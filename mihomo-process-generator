@@ -11,6 +11,10 @@ import sys
 CONFIG = Path("/etc/mihomo/config.yaml")
 MAP = "/run/mihomo-bpf/conn_owners"
 START = "ExecStart=\nExecStart=/usr/local/bin/mihomo -d /etc/mihomo\n"
+# On a valid non-iptables start, drop the /usr/bin/false placeholder and its
+# dynamic loader and libc from ExecPaths=, leaving only the static mihomo binary.
+EXEC_ONLY = "ExecPaths=\nExecPaths=/usr/local/bin/mihomo\n"
+MAX_SOCKET_BIND_RULES = 128
 # Restart=no keeps a blocked startup from restarting the failing placeholder forever.
 DENY = "[Service]\nExecStart=\nExecStart=/usr/bin/false\nRestart=no\n"
 BOOLEAN_DIR = Path("/sys/fs/selinux/booleans")
@@ -189,24 +193,25 @@ def listen_port(node):
     return int(number)
 
 
-def listener_port(node, yaml):
-    """Whether a listeners entry binds a port below 1024."""
+def listener_ports(node, yaml):
+    """Privileged port ranges (within 1..1023) bound by one listeners entry."""
     if not isinstance(node, yaml.MappingNode):
-        return False
+        return []
     try:
         found = fields(node, yaml)
     except ValueError:
         # A malformed entry doesn't affect the other listeners.
-        return False
+        return []
     node = value(found, "port", yaml)
     if node is None:
-        return False
+        return []
     if node.tag == INT:
         p = port(node)
-        return p is not None and 0 < p < 1024
+        return [(p, p)] if p is not None and 0 < p < 1024 else []
     if node.tag != STR:
-        return False
+        return []
     # mihomo accepts comma- or slash-separated single ports and inclusive ranges.
+    ranges = []
     for item in re.split(r"[,/]", node.value):
         bounds = item.strip(" []").split("-")
         if len(bounds) == 1:
@@ -223,8 +228,19 @@ def listener_port(node, yaml):
         if hi > 65535:
             continue
         if lo < 1024 and hi > 0:
-            return True
-    return False
+            ranges.append((max(lo, 1), min(hi, 1023)))
+    return ranges
+
+
+def merge_port_ranges(ranges):
+    """Sort and coalesce overlapping or adjacent (lo, hi) port ranges."""
+    merged = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
 
 
 def settings(filename):
@@ -299,11 +315,13 @@ def settings(filename):
     ]
     # Binding a port below 1024 needs CAP_NET_BIND_SERVICE. Port 0 asks for any free
     # port, so it doesn't.
-    bind_service = any(p is not None and 0 < p < 1024 for p in listeners)
+    low_ports = [(p, p) for p in listeners if p is not None and 0 < p < 1024]
     entries = found.get("listeners")
     if isinstance(entries, yaml.SequenceNode):
-        bind_service = bind_service or any(
-            listener_port(item, yaml) for item in entries.value)
+        for item in entries.value:
+            low_ports.extend(listener_ports(item, yaml))
+    bind_ports = merge_port_ranges(low_ports)
+    bind_service = bool(bind_ports)
     tproxy = port(value(found, "tproxy-port", yaml)) or 0
     iptables = found.get("iptables")
     iptables_found = fields(iptables, yaml) if isinstance(iptables, yaml.MappingNode) else {}
@@ -315,8 +333,9 @@ def settings(filename):
         and boolean(iptables_found, "enable", yaml)
         and not boolean(tun_found, "enable", yaml)
     )
-    return {"mode": mode, "bind_service": bind_service, "tproxy": tproxy,
-            "iptables": use_iptables, "bpf_map": bpf_map, "bpf_only": only}
+    return {"mode": mode, "bind_service": bind_service, "bind_ports": bind_ports,
+            "tproxy": tproxy, "iptables": use_iptables, "bpf_map": bpf_map,
+            "bpf_only": only}
 
 
 def lookup_mode(filename):
@@ -370,14 +389,28 @@ def observer_unit():
     )
 
 
+def bind_rules(bind_ports):
+    """Confine CAP_NET_BIND_SERVICE to the exact configured ports below 1024."""
+    if not bind_ports or len(bind_ports) > MAX_SOCKET_BIND_RULES:
+        return ""
+    lines = [
+        f"SocketBindAllow={lo}\n" if lo == hi else f"SocketBindAllow={lo}-{hi}\n"
+        for lo, hi in bind_ports
+    ]
+    lines.append("SocketBindDeny=1-1023\n")
+    return "".join(lines)
+
+
 # Mihomo's TPROXY setup runs iptables and ip, which the base unit can't: its exec
 # restriction forbids them, its empty root has no /lib64 for their ELF loader
 # (nor /etc/alternatives, through which Debian-style systems link iptables), and
 # iptables' legacy backend needs a raw socket and the xtables lock, which goes in
-# the runtime directory since the root is read-only. SELinux still requires
-# mihomo_use_iptables for all of it.
+# the runtime directory since the root is read-only. Writable paths stay non-executable,
+# and SELinux still requires mihomo_use_iptables for all of it.
 IPTABLES = (
     "NoExecPaths=\n"
+    "NoExecPaths=/etc/mihomo /etc/mihomo/ruleset /etc/mihomo/cache.db -/etc/mihomo/geoip.metadb /run/mihomo\n"
+    "RuntimeDirectory=mihomo\n"
     "BindReadOnlyPaths=-/lib64 -/etc/alternatives\n"
     "CapabilityBoundingSet=CAP_NET_RAW\n"
     "AmbientCapabilities=CAP_NET_RAW\n"
@@ -385,11 +418,16 @@ IPTABLES = (
 )
 
 
-def dropin(mode, bind_service=False, iptables=False, bpf_map=DEFAULT_MAP):
-    return _dropin(mode, bind_service, bpf_map=bpf_map) + (IPTABLES if iptables else "")
+def dropin(mode, bind_service=False, iptables=False, bpf_map=DEFAULT_MAP,
+           bind_ports=()):
+    bind_service = bind_service or bool(bind_ports)
+    return (
+        _dropin(mode, bind_service, bpf_map=bpf_map, bind_ports=bind_ports)
+        + (IPTABLES if iptables else EXEC_ONLY)
+    )
 
 
-def _dropin(mode, bind_service, bpf_map=DEFAULT_MAP):
+def _dropin(mode, bind_service, bpf_map=DEFAULT_MAP, bind_ports=()):
     if mode == "bpf":
         return (
             "[Unit]\nRequires=socketowner.service\nAfter=socketowner.service\n" +
@@ -397,8 +435,13 @@ def _dropin(mode, bind_service, bpf_map=DEFAULT_MAP):
             "\n[Service]\n" + START +
             # bpf is only needed to read socketowner's maps; the base unit denies it.
             "SystemCallFilter=bpf\n" +
+            # socketowner -exec-paths records cgroup paths in BPF, so host cgroupfs
+            # doesn't need to be visible. On systemd < 257 this line is ignored and
+            # the base unit's ProtectControlGroups=yes remains in effect.
+            "ProtectControlGroups=strict\n" +
             "BindReadOnlyPaths=/sys/fs/bpf/mihomo/maps:/run/mihomo-bpf\n" +
-            grants(bind_service)
+            grants(bind_service) +
+            bind_rules(bind_ports)
         )
     if mode == "proc":
         if bpf_map == MAP:
@@ -411,6 +454,7 @@ def _dropin(mode, bind_service, bpf_map=DEFAULT_MAP):
                 "SystemCallFilter=bpf\n" +
                 "ProtectProc=default\n" +
                 grants(bind_service, proc=True) +
+                bind_rules(bind_ports) +
                 # Optional socket-owner acceleration, including without -exec-paths.
                 "BindReadOnlyPaths=-/sys/fs/bpf/mihomo/maps:/run/mihomo-bpf\n"
             )
@@ -419,10 +463,17 @@ def _dropin(mode, bind_service, bpf_map=DEFAULT_MAP):
         return (
             "[Service]\n" + START +
             "ProtectProc=default\n" +
-            grants(bind_service, proc=True)
+            grants(bind_service, proc=True) +
+            bind_rules(bind_ports)
         )
     if mode == "off":
-        return "[Service]\n" + START + grants(bind_service)
+        return (
+            "[Service]\n" + START +
+            "ProtectControlGroups=strict\n" +
+            "PrivatePIDs=yes\n" +
+            grants(bind_service) +
+            bind_rules(bind_ports)
+        )
     raise ValueError("invalid lookup mode")
 
 
@@ -470,7 +521,8 @@ def generate(output, config=CONFIG):
         configuration = settings(config)
         contents = dropin(configuration["mode"], configuration["bind_service"],
                           iptables=configuration["iptables"],
-                          bpf_map=configuration["bpf_map"])
+                          bpf_map=configuration["bpf_map"],
+                          bind_ports=configuration["bind_ports"])
     except Exception:
         # YAML errors can include credentials from the offending line. Log no
         # configuration contents, and do not grant access on a parsing failure.

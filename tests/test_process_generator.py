@@ -69,6 +69,9 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("After=socketowner.service", unit)
         self.assertIn("BindReadOnlyPaths=/sys/fs/bpf/mihomo/maps:/run/mihomo-bpf", unit)
         self.assertIn("SystemCallFilter=bpf", unit)
+        self.assertIn("ProtectControlGroups=strict", unit)
+        self.assertNotIn("PrivatePIDs=yes", unit)
+        self.assertIn("ExecPaths=\nExecPaths=/usr/local/bin/mihomo\n", unit)
         self.assertNotIn("SYS_PTRACE", unit)
         self.assertNotIn("ProtectProc=default", unit)
         self.assertIn("ExecStart=/usr/local/bin/mihomo", unit)
@@ -87,6 +90,9 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotIn("Requires=", unit)
         self.assertIn("Wants=socketowner.service", unit)
         self.assertIn("SystemCallFilter=bpf", unit)
+        self.assertNotIn("ProtectControlGroups=strict", unit)
+        self.assertNotIn("PrivatePIDs=yes", unit)
+        self.assertIn("ExecPaths=\nExecPaths=/usr/local/bin/mihomo\n", unit)
         self.assertIn("BindReadOnlyPaths=-/sys/fs/bpf/mihomo/maps:/run/mihomo-bpf", unit)
 
     def test_proc_mode_adds_bpf_parts_only_for_the_service_map(self):
@@ -176,7 +182,11 @@ class GeneratorTests(unittest.TestCase):
                 status, unit, errors = self.generate(config)
                 self.assertEqual(status, 0, errors)
                 self.assertEqual("NoExecPaths=\n" in unit, lifted)
-                for line in ("BindReadOnlyPaths=-/lib64 -/etc/alternatives\n",
+                self.assertEqual("ExecPaths=\nExecPaths=/usr/local/bin/mihomo\n" in unit,
+                                 not lifted)
+                for line in ("NoExecPaths=/etc/mihomo /etc/mihomo/ruleset /etc/mihomo/cache.db -/etc/mihomo/geoip.metadb /run/mihomo\n",
+                             "RuntimeDirectory=mihomo\n",
+                             "BindReadOnlyPaths=-/lib64 -/etc/alternatives\n",
                              "AmbientCapabilities=CAP_NET_RAW\n",
                              "CapabilityBoundingSet=CAP_NET_RAW\n",
                              "Environment=XTABLES_LOCKFILE=/run/mihomo/xtables.lock\n"):
@@ -241,6 +251,39 @@ class GeneratorTests(unittest.TestCase):
                 status, unit, errors = self.generate("find-process-mode: off\n" + config)
                 self.assertEqual(status, 0, errors)
                 self.assertEqual("CAP_NET_BIND_SERVICE" in unit, granted)
+                self.assertEqual("SocketBindDeny=1-1023\n" in unit, granted)
+
+    def test_socket_bind_allow_confines_exact_privileged_ports(self):
+        cases = (
+            ("dns:\n  enable: true\n  listen: 127.1.1.1:53\n",
+             ["SocketBindAllow=53"]),
+            # Duplicates and adjacent ports coalesce into sorted minimal rules.
+            ("port: 53\ndns:\n  enable: true\n  listen: 127.1.1.1:53\n"
+             "listeners:\n  - name: a\n    port: '80,81,82,443'\n",
+             ["SocketBindAllow=53", "SocketBindAllow=80-82", "SocketBindAllow=443"]),
+            # Ranges crossing 1024 or starting at 0 clamp to 1..1023; reversed bounds swap.
+            ("listeners:\n  - name: a\n    port: '0-53,800-1080,700-600'\n",
+             ["SocketBindAllow=1-53", "SocketBindAllow=600-700",
+              "SocketBindAllow=800-1023"]),
+        )
+        for config, expected in cases:
+            with self.subTest(config=config):
+                status, unit, errors = self.generate("find-process-mode: off\n" + config)
+                self.assertEqual(status, 0, errors)
+                allow_lines = [line for line in unit.splitlines()
+                               if line.startswith("SocketBindAllow=")]
+                self.assertEqual(allow_lines, expected)
+                self.assertIn("SocketBindDeny=1-1023\n", unit)
+
+    def test_socket_bind_allow_omits_rules_when_over_systemd_limit(self):
+        # 129 non-adjacent odd ports in 1..1023 exceed systemd's 128-rule cap.
+        ports = ",".join(str(2 * i + 1) for i in range(129))
+        status, unit, errors = self.generate(
+            f"find-process-mode: off\nlisteners:\n  - name: a\n    port: '{ports}'\n")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("CAP_NET_BIND_SERVICE", unit)
+        self.assertNotIn("SocketBindAllow=", unit)
+        self.assertNotIn("SocketBindDeny=", unit)
 
     def test_listen_port_rejects_non_ascii_digits(self):
         status, unit, errors = self.generate(
@@ -331,6 +374,9 @@ class GeneratorTests(unittest.TestCase):
                 self.assertNotIn("BindReadOnlyPaths", unit)
                 self.assertNotIn("socketowner", unit)
                 self.assertNotIn("SystemCallFilter", unit)
+                self.assertIn("ProtectControlGroups=strict", unit)
+                self.assertIn("PrivatePIDs=yes", unit)
+                self.assertIn("ExecPaths=\nExecPaths=/usr/local/bin/mihomo\n", unit)
 
     def test_bpf_syscall_is_only_allowed_with_lookup(self):
         bpf = "find-process-bpf-map: /run/mihomo-bpf/conn_owners\n"

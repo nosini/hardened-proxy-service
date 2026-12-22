@@ -14,6 +14,7 @@ ExecStart=/usr/bin/false
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=1048576
+LimitCORE=0
 # Generous bounds against a runaway process, not a working-set target: mihomo
 # needs one thread per active connection and buffers traffic in memory.
 TasksMax=16384
@@ -28,20 +29,20 @@ AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes
 
 SystemCallFilter=@system-service
-# @system-service includes @ipc (process_vm_readv/writev), @keyring, @memlock,
-# @setuid and @chown. Mihomo and the Go runtime need none of them: no keyrings,
-# no mlock, credentials come from systemd, and the files mihomo writes (cache.db,
-# ruleset) are already owned by its user. Denying the process_vm calls matters in
-# /proc mode, where CAP_SYS_PTRACE and the host PID namespace would otherwise let a
-# compromised mihomo read or write other processes' memory. kcmp compares other
-# processes' file descriptors, which process lookup does not need.
-# EPERM makes a denied call fail softly instead of killing the process.
-SystemCallFilter=~process_vm_readv process_vm_writev kcmp @keyring @memlock @setuid @chown
+# @system-service includes @aio (io_uring), @ipc (SysV IPC, POSIX message queues,
+# memfd_create, process_madvise, process_vm_readv/writev, pipe/pipe2), @keyring,
+# @memlock, @setuid, @chown, kcmp, userfaultfd and execveat. Mihomo and the Go
+# runtime need none of them except pipe/pipe2 (for os/exec in TPROXY mode).
+# Never-legitimate inspection and exploit primitives terminate the process with
+# SIGSYS (:kill); everything else fails softly with EPERM.
+SystemCallFilter=~@ipc @keyring @memlock @setuid @chown execveat
+SystemCallFilter=pipe pipe2
+SystemCallFilter=~@aio:kill process_vm_readv:kill process_vm_writev:kill kcmp:kill userfaultfd:kill
 SystemCallFilter=~open_by_handle_at name_to_handle_at kexec_load kexec_file_load swapon swapoff
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
 
-TemporaryFileSystem=/:ro
+TemporaryFileSystem=/:ro,noexec
 # Config dir is read-only; only the paths mihomo actually updates are writable.
 # /proc is read-only too, with other users' processes hidden unless lookup needs them.
 # cache.db MUST be writable: profile.store-fake-ip/store-selected open it O_RDWR, and a
@@ -63,7 +64,11 @@ BindPaths=-/etc/mihomo/geoip.metadb
 # ExecStart=/usr/bin/false that the generator replaces. /usr stays readable: mihomo reads
 # CA bundles and zoneinfo from it. /usr/bin/false also needs its dynamic loader and libc;
 # allow both the /lib64 and the usr-merged /usr/lib64 path, and ignore whichever is absent.
-NoExecPaths=/
+# NoExecPaths= must name the bound paths rather than "/": a NoExecPaths=/ entry takes
+# precedence over TemporaryFileSystem=/ in systemd's mount deduplication and would drop
+# the empty tmpfs root.
+NoExecPaths=/usr /etc/mihomo /etc/mihomo/ruleset /etc/mihomo/cache.db
+NoExecPaths=-/etc/mihomo/geoip.metadb -/etc/ssl -/etc/pki -/etc/ca-certificates -/var/lib/ca-certificates
 ExecPaths=/usr/local/bin/mihomo /usr/bin/false
 ExecPaths=-/lib64/ld-linux-x86-64.so.2 -/usr/lib64/ld-linux-x86-64.so.2
 ExecPaths=-/lib64/libc.so.6 -/usr/lib64/libc.so.6
@@ -88,14 +93,15 @@ KeyringMode=private
 ProtectClock=yes
 ProtectKernelLogs=yes
 ProtectHostname=yes
-PrivateTmp=yes
 # No SysV IPC or POSIX message queues are shared with the host; mihomo uses
 # neither (its own Unix sockets are unaffected).
 PrivateIPC=yes
 RemoveIPC=yes
 UMask=0077
-RuntimeDirectory=mihomo
 RestrictNamespaces=yes
+# Block exotic and network filesystems even through /proc/<pid>/root in /proc mode
+# (uses BPF LSM; ignored on kernels without it).
+RestrictFileSystems=~@network debugfs tracefs fuse fusectl
 
 # Device cgroup allowlist: standard pseudo-devices + TUN. Of those, only /dev/null and
 # /dev/net/tun are bound into the sandbox (Go uses getrandom(2), not /dev/urandom).

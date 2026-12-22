@@ -5,9 +5,11 @@ with an nftables kill switch and an SELinux policy.
 
 - `mihomo.service` runs mihomo as an unprivileged `mihomo` user in an empty, read-only root.
   Only `/usr`, the trust stores and `/etc/mihomo` are visible. Of those, only `ruleset/`,
-  `cache.db` and `geoip.metadb` are writable, and nothing but mihomo itself, the unit's
-  fail-closed `/usr/bin/false` and the loader and libc `/usr/bin/false` needs may be
-  executed. `/etc/hosts` and `/etc/resolv.conf` are not mounted, so configure mihomo's DNS
+  `cache.db` and `geoip.metadb` are writable, and on a valid non-TPROXY start only mihomo
+  itself may be executed (the base unit also allows the fail-closed `/usr/bin/false` and its
+  loader and libc, which the generator drops once it replaces `ExecStart=`; a dynamically
+  linked custom mihomo build needs a drop-in to restore its loader and libc). `/etc/hosts`
+  and `/etc/resolv.conf` are not mounted, so configure mihomo's DNS
   servers explicitly. In BPF-only mode, other users' processes are hidden; it learns which
   process owns a connection from socketowner.
 - `killswitch.service` loads `nftables-killswitch.conf` before the network comes up. It
@@ -221,7 +223,8 @@ The generator also adds `CAP_NET_BIND_SERVICE` when a checked listener port is b
 1024: `dns.listen` when `dns.enable` is true, `mixed-port`, `port`, `socks-port`,
 `redir-port`, `tproxy-port`, `external-controller`, `external-controller-tls` (both
 `host:port`, including `[::]:53`), `tuic-server.listen` when `tuic-server.enable` is
-true, and `listeners[].port` (single ports, comma lists and ranges). Higher ports run
+true, and `listeners[].port` (single ports, comma lists and ranges), and confines it to
+those exact ports with `SocketBindAllow=` and `SocketBindDeny=1-1023`. Higher ports run
 without it. `mihomo.te` allows `name_bind` only on `dns_port_t` and `unreserved_port_t`,
 so other ports below 1024, such as 80 or 443, still need an SELinux policy allowance
 even with `CAP_NET_BIND_SERVICE`.
@@ -540,9 +543,13 @@ it can replace the old heartbeat and pins.
 The observer runs as root in `socketowner_wine_t`, separate from the oneshot
 loader's domain. Its capability set includes `CAP_SYS_PTRACE` and
 `CAP_DAC_READ_SEARCH` to discover pasta through other users' process fd links,
-as well as `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` and `CAP_CHOWN`. It sees the
-host network namespace and process links, while its filesystem view is an empty,
-read-only root with only the paths it uses bound in. SELinux grants read-only
+as well as `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` and `CAP_CHOWN` for
+loading, attaching and publishing; once attached and published it drops
+`CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN` and `CAP_CHOWN` (the service runs
+with `SupplementaryGroups=mihomo` so re-pinning still sets the reader group
+without `CAP_CHOWN`). It sees the host network namespace and process links, while
+its filesystem view is an empty, read-only root with only the paths it uses bound
+in. SELinux grants read-only
 process inspection. The only other processes' files it opens are pasta command
 lines; the policy allows that open for processes in `pasta_t` and
 `sandbox_pasta_t`. No process tracing or memory access is granted. Wine,
@@ -712,12 +719,14 @@ sudo setsebool -P mihomo_use_iptables on
 
 The generator warns at boot when mihomo will run `iptables` and the boolean is off. Only
 then does its drop-in give the unit what `iptables` and `ip` need: it lifts the
-`NoExecPaths=` restriction, binds `/lib64` (their ELF loader) and `/etc/alternatives` (where
-Debian-style systems link `iptables`) read-only, and adds `CAP_NET_RAW` for the raw socket of
-iptables' legacy backend, the default on openSUSE. The legacy backend also takes the xtables
-lock, which the drop-in points at `/run/mihomo/xtables.lock` because the service can't write
-the host's `/run/xtables.lock`; mihomo's rule setup therefore doesn't wait for other
-legacy `iptables` commands running at the same moment. SELinux still allows exec only of
+`NoExecPaths=/` restriction while keeping `/etc/mihomo` and `/run/mihomo` non-executable,
+creates `RuntimeDirectory=mihomo`, binds `/lib64` (their ELF loader) and
+`/etc/alternatives` (where Debian-style systems link `iptables`) read-only, and adds
+`CAP_NET_RAW` for the raw socket of iptables' legacy backend, the default on openSUSE. The
+legacy backend also takes the xtables lock, which the drop-in points at
+`/run/mihomo/xtables.lock` because the service can't write the host's `/run/xtables.lock`;
+mihomo's rule setup therefore doesn't wait for other legacy `iptables` commands running at
+the same moment. SELinux still allows exec only of
 those commands, the lock file and loading the xtables modules they use, and only with the
 boolean. The service keeps `/proc/sys` read-only, so with an `inbound-interface` other than
 `lo` the host must enable `net.ipv4.ip_forward` itself.

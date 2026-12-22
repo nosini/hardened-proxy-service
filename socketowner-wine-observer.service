@@ -13,20 +13,23 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 # mihomo-process-generator replaces the group name with its numeric GID in a drop-in, so
-# the observer needs no /etc to look it up.
+# the observer needs no /etc to look it up. Being a member of the reader group lets the
+# observer re-pin maps and chgrp them to mihomo after dropping CAP_CHOWN.
+SupplementaryGroups=mihomo
 Environment=READER_GROUP=mihomo
 ExecStart=/usr/local/bin/socketowner-wine-observer -pin /sys/fs/bpf/mihomo/maps -reader-group ${READER_GROUP}
 Restart=on-failure
 # A killed observer leaves pins; wait past the five-second heartbeat expiry.
 RestartSec=6
 TimeoutStartSec=30
+LimitCORE=0
 # Each Wine socket logs a few JSON lines. Bound bursts from a game opening many,
 # below journald's default of 10000 per 30 seconds.
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=2000
 # CAP_SYS_PTRACE and CAP_DAC_READ_SEARCH let it follow other users' process links to find
 # each sandbox's pasta. The others load and attach the capture programs and give the
-# published maps to the reader group.
+# published maps to the reader group; the observer drops them once attached and published.
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN CAP_CHOWN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 SystemCallFilter=@system-service bpf

@@ -1,4 +1,4 @@
-policy_module(mihomo, 1.15)
+policy_module(mihomo, 1.16)
 
 type mihomo_t;
 type mihomo_exec_t;
@@ -47,13 +47,10 @@ gen_tunable(mihomo_use_iptables, false)
 # mihomo_find_process_proc; the systemd generator selects the service's sandbox and warns
 # when /proc is selected but the boolean is off.
 
-domain_getattr_all_domains(mihomo_t)
-
 gen_require(`
     type cgroup_t;
     type dns_port_t;
     type ifconfig_exec_t;
-    type init_t;
     type iptables_exec_t;
     type node_t;
     type proc_net_t;
@@ -156,8 +153,6 @@ allow mihomo_t cgroup_t:filesystem getattr;
 dontaudit mihomo_t cgroup_t:file { open read };
 allow mihomo_t sysctl_net_t:dir search;
 allow mihomo_t sysctl_net_t:file { open read };
-allow mihomo_t init_t:dir read;
-allow mihomo_t init_t:lnk_file read;
 
 allow mihomo_t proc_net_t:file { getattr open read };
 allow mihomo_t proc_net_t:dir { getattr open read search };
@@ -176,6 +171,7 @@ kernel_read_system_state(mihomo_t)
 # so a compromised mihomo can reach files outside its sandbox through them. Its own type
 # enforcement still decides which of those files it can read.
 tunable_policy(`mihomo_find_process_proc',`
+    domain_getattr_all_domains(mihomo_t)
     allow mihomo_t self:netlink_tcpdiag_socket { bind create getattr getopt nlmsg_read read write };
     allow mihomo_t self:capability { dac_read_search sys_ptrace };
     allow mihomo_t self:cap_userns sys_ptrace;
@@ -241,6 +237,8 @@ init_daemon_domain(socketowner_wine_t, socketowner_wine_exec_t)
 allow socketowner_wine_t self:capability { chown net_admin dac_read_search sys_ptrace };
 allow socketowner_wine_t self:cap_userns sys_ptrace;
 allow socketowner_wine_t self:capability2 { bpf perfmon };
+# Dropping startup-only capabilities after attaching programs and publishing maps
+allow socketowner_wine_t self:process setcap;
 allow socketowner_wine_t self:bpf { map_create map_read map_write prog_load prog_run };
 dev_read_sysfs(socketowner_wine_t)
 fs_list_cgroup_dirs(socketowner_wine_t)
@@ -248,7 +246,6 @@ dontaudit socketowner_wine_t cgroup_t:file { open read };
 allow socketowner_wine_t bpf_t:filesystem getattr;
 fs_manage_bpf_dirs(socketowner_wine_t)
 fs_manage_bpf_files(socketowner_wine_t)
-auth_read_passwd(socketowner_wine_t)
 # The observer also checks /sys/kernel/security/lsm before attaching its LSM hooks.
 allow socketowner_wine_t security_t:dir search;
 allow socketowner_wine_t security_t:file { getattr open read };
